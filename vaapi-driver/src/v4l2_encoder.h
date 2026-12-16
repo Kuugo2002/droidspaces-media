@@ -13,12 +13,15 @@ enum dmd_enc_profile {
     DMD_ENC_VP9_0,
 };
 #define DMD_ENC_CAP(p) (1u << (p))
+#define DMD_ENC_CQP_CAP(p) (1u << (8 + (p)))
 #define DMD_ENC_PACKET_KEYFRAME 1u
 
 struct dmd_enc_config {
     enum dmd_enc_profile profile;
     unsigned width, height, bitrate, fps_num, fps_den, gop_size;
     int cbr;
+    int cqp;
+    unsigned fixed_qp; /* One H.264 QP for the lifetime of a CQP session. */
     /* Bitstream level_idc (H.264 10..62; HEVC 30..186), zero = default. */
     unsigned level;
     /* Optional rate-control hints, in bits. Unsupported hints retain the
@@ -41,7 +44,8 @@ struct dmd_enc_config {
 struct dmd_v4l2_encoder;
 
 /* Probe only the selected device (DMD_VA_ENCODE_DEVICE, default video33).
- * The result describes kernel formats/profiles, not a successful frame test. */
+ * The mask describes formats, profiles and verified fixed-QP controls,
+ * without allocating buffers or submitting frames. */
 uint32_t dmd_v4l2_enc_probe(void);
 /* Optional kernel-advertised coded-size bounds; -1 if unavailable. */
 int dmd_v4l2_enc_get_limits(enum dmd_enc_profile profile,

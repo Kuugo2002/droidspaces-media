@@ -46,6 +46,7 @@
 #define ENC_MSM_HEVC_PROFILE (ENC_MSM_BASE + 40)
 #define ENC_MSM_HEVC_LEVEL (ENC_MSM_BASE + 41)
 #define ENC_MSM_SLICE_DELIVERY (ENC_MSM_BASE + 18)
+#define ENC_MSM_FRAME_RATE (ENC_MSM_BASE + 0x35)
 #define ENC_MSM_EVENT_ERROR (V4L2_EVENT_PRIVATE_START + 0x1000 + 5)
 #define ENC_MSM_CODECCONFIG 0x00020000u
 #define ENC_MSM_SUBFRAME 0x00000080u
@@ -231,6 +232,37 @@ static int exact_control(int fd, uint32_t id, int value, int msm)
     return 0;
 }
 
+static int set_checked_control(int fd, uint32_t id, int value)
+{
+    if (set_control(fd, id, value) < 0)
+        return -1;
+    struct v4l2_control ctrl = { .id = id };
+    if (enc_ioctl(fd, VIDIOC_G_CTRL, &ctrl) < 0)
+        return -1;
+    if (ctrl.value != value) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    return 0;
+}
+
+static int configure_cqp(int fd, int msm, unsigned qp)
+{
+    if (set_checked_control(fd, V4L2_CID_MPEG_VIDEO_FRAME_RC_ENABLE, 0) < 0)
+        return -1;
+    if (set_checked_control(fd, V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, (int)qp) == 0 &&
+        set_checked_control(fd, V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, (int)qp) == 0)
+        return 0;
+    if (!msm || !unsupported(errno))
+        return -1;
+
+    /* Downstream SM8250 uses the generic frame-QP IDs 602/603 for AVC
+     * as well as HEVC. Use the Linux header aliases for those IDs. */
+    if (set_checked_control(fd, V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP, (int)qp) < 0)
+        return -1;
+    return set_checked_control(fd, V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP, (int)qp);
+}
+
 static int profile_control(int fd, enum dmd_enc_profile profile, int msm)
 {
     uint32_t id;
@@ -258,7 +290,16 @@ static int profile_control(int fd, enum dmd_enc_profile profile, int msm)
     return -1;
 }
 
-static int check_frame_size(int fd, uint32_t fourcc, unsigned width, unsigned height)
+static int msm_empty_frame_sizes(int msm, const struct v4l2_frmsizeenum *sizes)
+{
+    const struct v4l2_frmsize_stepwise *s = &sizes->stepwise;
+    return msm && (sizes->type == V4L2_FRMSIZE_TYPE_STEPWISE ||
+                   sizes->type == V4L2_FRMSIZE_TYPE_CONTINUOUS) &&
+           !s->min_width && !s->max_width && !s->step_width &&
+           !s->min_height && !s->max_height && !s->step_height;
+}
+
+static int check_frame_size(int fd, int msm, uint32_t fourcc, unsigned width, unsigned height)
 {
     int have_sizes = 0;
     for (unsigned index = 0; index < 256; ++index) {
@@ -271,6 +312,9 @@ static int check_frame_size(int fd, uint32_t fourcc, unsigned width, unsigned he
             errno = ENOTSUP;
             return -1;
         }
+        /* The SM8250 vendor kernel returns a successful but empty range.
+         * Use S_FMT to validate the requested size on that kernel. */
+        if (!index && msm_empty_frame_sizes(msm, &sizes)) return 0;
         have_sizes = 1;
         if (sizes.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
             if (width == sizes.discrete.width && height == sizes.discrete.height)
@@ -295,13 +339,13 @@ static int check_frame_size(int fd, uint32_t fourcc, unsigned width, unsigned he
     return -1;
 }
 
-static int choose_coded_format(int fd, enum dmd_enc_profile profile,
+static int choose_coded_format(int fd, int msm, enum dmd_enc_profile profile,
                                unsigned width, unsigned height)
 {
     uint32_t fourcc = coded_fourcc(profile);
     int supported = has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc);
     if (supported <= 0) { if (!supported) errno = ENOTSUP; return -1; }
-    if (check_frame_size(fd, fourcc, width, height) < 0) return -1;
+    if (check_frame_size(fd, msm, fourcc, width, height) < 0) return -1;
     struct v4l2_format fmt = {0};
     fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
     fmt.fmt.pix_mp.pixelformat = fourcc;
@@ -309,11 +353,15 @@ static int choose_coded_format(int fd, enum dmd_enc_profile profile,
     fmt.fmt.pix_mp.height = height;
     fmt.fmt.pix_mp.field = V4L2_FIELD_NONE;
     if (enc_ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) return -1;
-    if (fmt.fmt.pix_mp.pixelformat != fourcc) { errno = ENOTSUP; return -1; }
+    if (fmt.fmt.pix_mp.pixelformat != fourcc ||
+        fmt.fmt.pix_mp.width != width || fmt.fmt.pix_mp.height != height) {
+        errno = ENOTSUP;
+        return -1;
+    }
     return 0;
 }
 
-static int probe_coded_format(int fd, enum dmd_enc_profile profile)
+static int probe_coded_format(int fd, int msm, enum dmd_enc_profile profile)
 {
     uint32_t fourcc = coded_fourcc(profile);
     int exists = has_format(fd, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, fourcc);
@@ -321,6 +369,8 @@ static int probe_coded_format(int fd, enum dmd_enc_profile profile)
     unsigned width = 1920, height = 1080;
     struct v4l2_frmsizeenum sizes = { .pixel_format = fourcc };
     if (enc_ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &sizes) == 0) {
+        if (msm_empty_frame_sizes(msm, &sizes))
+            return choose_coded_format(fd, msm, profile, width, height);
         if (sizes.type == V4L2_FRMSIZE_TYPE_DISCRETE) {
             width = sizes.discrete.width;
             height = sizes.discrete.height;
@@ -335,7 +385,7 @@ static int probe_coded_format(int fd, enum dmd_enc_profile profile)
     }
     /* Prefer an advertised legal geometry. A small encoder must not lose
      * all profiles merely because it cannot configure our old 1080p probe. */
-    return choose_coded_format(fd, profile, width, height);
+    return choose_coded_format(fd, msm, profile, width, height);
 }
 
 uint32_t dmd_v4l2_enc_probe(void)
@@ -349,13 +399,17 @@ uint32_t dmd_v4l2_enc_probe(void)
         if (fd < 0) { saved = errno; break; }
         int msm = 0;
         if (check_device(fd, &msm) == 0 &&
-            probe_coded_format(fd, (enum dmd_enc_profile)p) == 0 &&
+            probe_coded_format(fd, msm, (enum dmd_enc_profile)p) == 0 &&
             profile_control(fd, (enum dmd_enc_profile)p, msm) == 0) {
             int nv12 = has_format(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                                   V4L2_PIX_FMT_NV12);
             if (!nv12) nv12 = has_format(fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
                                          V4L2_PIX_FMT_NV12M);
-            if (nv12 > 0) mask |= DMD_ENC_CAP(p);
+            if (nv12 > 0) {
+                mask |= DMD_ENC_CAP(p);
+                if (p <= DMD_ENC_H264_HIGH && configure_cqp(fd, msm, 26) == 0)
+                    mask |= DMD_ENC_CQP_CAP(p);
+            }
         }
         saved = errno;
         close(fd);
@@ -383,6 +437,7 @@ int dmd_v4l2_enc_get_limits(enum dmd_enc_profile profile,
      * fourcc values. ENUM_FMT above is mandatory before trusting this ioctl. */
     struct v4l2_frmsizeenum sizes = { .pixel_format = fourcc };
     if (enc_ioctl(fd, VIDIOC_ENUM_FRAMESIZES, &sizes) < 0) goto done;
+    if (msm_empty_frame_sizes(msm, &sizes)) { errno = ENOTSUP; goto done; }
     if (sizes.type != V4L2_FRMSIZE_TYPE_CONTINUOUS &&
         sizes.type != V4L2_FRMSIZE_TYPE_STEPWISE) { errno = ENOTSUP; goto done; }
     if (!sizes.stepwise.min_width || !sizes.stepwise.min_height ||
@@ -564,6 +619,11 @@ static int deblock_control(struct dmd_v4l2_encoder *enc, uint32_t id, int value)
         errno = ENOTSUP;
         return -1;
     }
+    /* Older msm_vidc fills the range and default but leaves type unset.
+     * Keep the documented default in this case; nondefault filtering still
+     * requires verifiable controls. */
+    if (enc->msm && !query.type && !value && !query.default_value)
+        return 0;
     if ((query.type != V4L2_CTRL_TYPE_INTEGER && query.type != V4L2_CTRL_TYPE_MENU) ||
         value < query.minimum || value > query.maximum ||
         (query.step > 1 && ((int64_t)value - query.minimum) % query.step)) {
@@ -617,8 +677,12 @@ static int configure_deblocking(struct dmd_v4l2_encoder *enc)
 static int configure_controls(struct dmd_v4l2_encoder *enc)
 {
     if (profile_control(enc->fd, enc->cfg.profile, enc->msm) < 0 ||
-        configure_level(enc) < 0 ||
-        exact_control(enc->fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
+        configure_level(enc) < 0)
+        return -1;
+    if (enc->cfg.cqp) {
+        if (configure_cqp(enc->fd, enc->msm, enc->cfg.fixed_qp) < 0)
+            return -1;
+    } else if (exact_control(enc->fd, V4L2_CID_MPEG_VIDEO_BITRATE_MODE,
                       enc->cfg.cbr ? V4L2_MPEG_VIDEO_BITRATE_MODE_CBR :
                                      V4L2_MPEG_VIDEO_BITRATE_MODE_VBR, enc->msm) < 0 ||
         exact_control(enc->fd, V4L2_CID_MPEG_VIDEO_BITRATE,
@@ -661,13 +725,32 @@ static int configure_controls(struct dmd_v4l2_encoder *enc)
             return -1;
     }
     if (configure_qp_bounds(enc) < 0 || configure_deblocking(enc) < 0) return -1;
-    rate_control_hints(enc);
+    if (!enc->cfg.cqp) rate_control_hints(enc);
+    return 0;
+}
+
+static int configure_frame_rate(struct dmd_v4l2_encoder *enc)
+{
+    struct v4l2_streamparm parm = { .type = enc->input.type };
+    struct v4l2_fract *interval = &parm.parm.output.timeperframe;
+    interval->numerator = enc->cfg.fps_den;
+    interval->denominator = enc->cfg.fps_num;
+    if (enc_ioctl(enc->fd, VIDIOC_S_PARM, &parm) < 0) {
+        if (!enc->msm || !unsupported(errno)) return -1;
+        /* SM8250 msm_vidc takes an unsigned Q16 frame rate via S_CTRL. */
+        uint64_t rate = (uint64_t)enc->cfg.fps_num * 65536u / enc->cfg.fps_den;
+        if (!rate || rate > INT_MAX) { errno = ERANGE; return -1; }
+        return set_control(enc->fd, ENC_MSM_FRAME_RATE, (int)rate);
+    }
+    uint64_t lhs = (uint64_t)interval->numerator * enc->cfg.fps_num;
+    uint64_t rhs = (uint64_t)interval->denominator * enc->cfg.fps_den;
+    if (!lhs || lhs != rhs) { errno = ENOTSUP; return -1; }
     return 0;
 }
 
 static int configure_formats(struct dmd_v4l2_encoder *enc)
 {
-    if (choose_coded_format(enc->fd, enc->cfg.profile,
+    if (choose_coded_format(enc->fd, enc->msm, enc->cfg.profile,
                             enc->cfg.width, enc->cfg.height) < 0)
         return -1;
     int available = has_format(enc->fd, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE,
@@ -705,17 +788,7 @@ static int configure_formats(struct dmd_v4l2_encoder *enc)
                fmt.fmt.pix_mp.height != enc->cfg.height) {
         return -1;
     }
-    struct v4l2_streamparm parm = {0};
-    parm.type = enc->input.type;
-    parm.parm.output.timeperframe.numerator = enc->cfg.fps_den;
-    parm.parm.output.timeperframe.denominator = enc->cfg.fps_num;
-    if (enc_ioctl(enc->fd, VIDIOC_S_PARM, &parm) < 0) return -1;
-    uint64_t lhs = (uint64_t)parm.parm.output.timeperframe.numerator * enc->cfg.fps_num;
-    uint64_t rhs = (uint64_t)parm.parm.output.timeperframe.denominator * enc->cfg.fps_den;
-    /* msm_vidc stores a fixed-point frame rate; it may return a reduced
-     * equivalent rational, which is accepted, but never round 29.97 to 30. */
-    if (!lhs || lhs != rhs) { errno = ENOTSUP; return -1; }
-    if (configure_controls(enc) < 0) return -1;
+    if (configure_frame_rate(enc) < 0 || configure_controls(enc) < 0) return -1;
 
     if (queue_format(enc, &enc->input, &fmt) < 0) return -1;
     if (fmt.fmt.pix_mp.pixelformat != fourcc ||
@@ -724,6 +797,10 @@ static int configure_formats(struct dmd_v4l2_encoder *enc)
         (enc->nv12m && enc->input.planes < 2)) { errno = EPROTO; return -1; }
     enc->stride = fmt.fmt.pix_mp.plane_fmt[0].bytesperline;
     enc->slice_height = fmt.fmt.pix_mp.height;
+    /* Newer msm_vidc uses this reserved field for the Venus Y plane's
+     * padded height. The visible height in G_FMT is kept for cropping. */
+    if (enc->msm && !enc->nv12m && fmt.fmt.pix_mp.plane_fmt[0].reserved[0])
+        enc->slice_height = fmt.fmt.pix_mp.plane_fmt[0].reserved[0];
     if (!enc->stride) {
         /* 4.14 msm_venc does not report bytesperline or padded scanlines.
          * Linear Venus NV12: Y stride aligns to 128, scanlines to 32.  This
@@ -738,6 +815,7 @@ static int configure_formats(struct dmd_v4l2_encoder *enc)
     size_t y_size = (size_t)enc->stride * enc->slice_height;
     size_t uv_size = (size_t)enc->uv_stride * ((enc->slice_height + 1u) / 2u);
     if (enc->stride < enc->cfg.width || enc->uv_stride < enc->cfg.width ||
+        enc->slice_height < enc->cfg.height ||
         y_size > enc->input.size[0] ||
         (enc->nv12m ? uv_size > enc->input.size[1]
                     : uv_size > enc->input.size[0] - y_size)) {
@@ -980,7 +1058,8 @@ int dmd_v4l2_enc_open(struct dmd_v4l2_encoder **out,
     *out = NULL;
     if (!cfg || !coded_fourcc(cfg->profile) || !cfg->width || !cfg->height ||
         ((cfg->width | cfg->height) & 1u) || cfg->width > 16384 || cfg->height > 16384 ||
-        !cfg->bitrate || cfg->bitrate > INT_MAX || cfg->peak_bitrate > INT_MAX ||
+        (!cfg->cqp && !cfg->bitrate) || cfg->bitrate > INT_MAX || cfg->peak_bitrate > INT_MAX ||
+        (cfg->cqp && (cfg->profile > DMD_ENC_H264_HIGH || cfg->fixed_qp > 51)) ||
         (cfg->peak_bitrate && cfg->peak_bitrate < cfg->bitrate) ||
         cfg->min_qp > 51 || cfg->max_qp > 51 ||
         cfg->h264_deblock_mode > 2 ||
@@ -1033,6 +1112,11 @@ int dmd_v4l2_enc_open(struct dmd_v4l2_encoder **out,
     *out = enc;
     return 0;
 fail:
+    if (getenv("DMD_VA_LOG")) {
+        int saved = errno;
+        fprintf(stderr, "[v4l2-enc] open failed: %s\n", strerror(saved));
+        errno = saved;
+    }
     dmd_v4l2_enc_close(enc);
     return -1;
 }
@@ -1251,6 +1335,11 @@ int dmd_v4l2_enc_frame(struct dmd_v4l2_encoder *enc,
          * buffer. Try DQBUF first; its errno gives the actual driver error. */
     }
 fail:
+    if (getenv("DMD_VA_LOG")) {
+        int saved = errno;
+        fprintf(stderr, "[v4l2-enc] frame failed: %s\n", strerror(saved));
+        errno = saved;
+    }
     enc->failed = 1;
     return -1;
 }

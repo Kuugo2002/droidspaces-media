@@ -66,7 +66,7 @@ SOURCES := $(SRCDIR)/bitstream.c $(SRCDIR)/driver.c $(SRCDIR)/profiles.c $(SRCDI
           $(SRCDIR)/v4l2_backend.c $(SRCDIR)/decode.c $(SRCDIR)/image.c \
            $(SRCDIR)/h264_bitstream.c $(SRCDIR)/hevc_bitstream.c $(SRCDIR)/hevc_slice.c $(SRCDIR)/export.c \
            $(SRCDIR)/av1_bitstream.c $(SRCDIR)/mpeg2_bitstream.c \
-           $(SRCDIR)/encode.c $(SRCDIR)/v4l2_encoder.c $(SRCDIR)/video_stats.c
+           $(SRCDIR)/encode.c $(SRCDIR)/v4l2_encoder.c $(SRCDIR)/video_proc.c $(SRCDIR)/video_stats.c
 OBJECTS := $(patsubst $(SRCDIR)/%.c,$(BUILD)/%.o,$(SOURCES))
 DEPS    := $(OBJECTS:.o=.d)
 

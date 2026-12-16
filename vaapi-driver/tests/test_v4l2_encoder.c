@@ -51,6 +51,7 @@ static int cap_phase, input_pending, scenario, legacy, allocs, maps, closes;
 static int next_dma = 200, reserved_seen;
 static int advertise_sizes;
 static unsigned advertised_max = 8192;
+static int sm8250_layout, vendor_fps_requests;
 static int peak_test, peak_seen;
 static int qp_mode, qp_reads, qp_sets;
 static int qp_values[6];
@@ -132,6 +133,10 @@ static int mock_ioctl(int fd, unsigned long req, ...) {
             errno = EINVAL;
             return -1;
         }
+        if (!advertised_max) {
+            v->type = V4L2_FRMSIZE_TYPE_STEPWISE;
+            return 0;
+        }
         v->type = V4L2_FRMSIZE_TYPE_CONTINUOUS;
         v->stepwise.min_width = v->stepwise.min_height = 128;
         v->stepwise.max_width = v->stepwise.max_height = advertised_max;
@@ -160,6 +165,11 @@ static int mock_ioctl(int fd, unsigned long req, ...) {
             v->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? (legacy ? 0 : 320) : 0;
         v->fmt.pix_mp.plane_fmt[0].sizeimage =
             v->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? (legacy ? 147456 : 115200) : 4096;
+        if (sm8250_layout && v->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) {
+            v->fmt.pix_mp.plane_fmt[0].bytesperline = 512;
+            v->fmt.pix_mp.plane_fmt[0].reserved[0] = 256;
+            v->fmt.pix_mp.plane_fmt[0].sizeimage = 512 * 256 * 3 / 2;
+        }
         if (v->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
             input_fmt = *v;
         else
@@ -171,12 +181,22 @@ static int mock_ioctl(int fd, unsigned long req, ...) {
         *v = v->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE ? input_fmt : coded_fmt;
         return 0;
     }
-    case VIDIOC_S_SELECTION:
     case VIDIOC_S_PARM:
+        if (sm8250_layout) {
+            errno = ENOTTY;
+            return -1;
+        }
+        return 0;
+    case VIDIOC_S_SELECTION:
     case VIDIOC_SUBSCRIBE_EVENT:
         return 0;
     case VIDIOC_S_CTRL: {
         struct v4l2_control *v = arg;
+        if (v->id == ENC_MSM_FRAME_RATE) {
+            assert(sm8250_layout && v->value == (int)(30000ull * 65536 / 1001));
+            vendor_fps_requests++;
+            return 0;
+        }
         int d = deblock_index(v->id);
         if (d >= 0) {
             deblock_sets++;
@@ -237,6 +257,12 @@ static int mock_ioctl(int fd, unsigned long req, ...) {
         int d = deblock_index(v->id);
         if (d >= 0) {
             deblock_queries++;
+            if (sm8250_layout) {
+                v->minimum = d ? -6 : 0;
+                v->maximum = d ? 6 : 2;
+                /* Downstream msm_vidc leaves the control type unset. */
+                return 0;
+            }
             if (!deblock_test || (d == 1 && deblock_test == 2)) {
                 errno = EINVAL;
                 return -1;
@@ -511,6 +537,25 @@ int main(void) {
     assert(dmd_v4l2_enc_probe() ==
            (DMD_ENC_CAP(DMD_ENC_H264_BASELINE) | DMD_ENC_CAP(DMD_ENC_H264_MAIN) |
             DMD_ENC_CAP(DMD_ENC_H264_HIGH)));
+    /* The SM8250 msm_vidc returns a zero stepwise range and a padded Y
+     * plane height in the negotiated pixel format. */
+    struct dmd_enc_config sm8250 = {.profile = DMD_ENC_H264_HIGH,
+        .width = 320, .height = 240, .bitrate = 500000,
+        .fps_num = 30000, .fps_den = 1001, .gop_size = 30};
+    advertised_max = 0;
+    legacy = 0;
+    assert(dmd_v4l2_enc_probe() == 0);
+    legacy = sm8250_layout = 1;
+    assert(dmd_v4l2_enc_probe() & DMD_ENC_CAP(DMD_ENC_H264_HIGH));
+    assert(dmd_v4l2_enc_get_limits(DMD_ENC_H264_MAIN, &minw, &minh, &maxw, &maxh) == -1 &&
+           errno == ENOTSUP);
+    assert(dmd_v4l2_enc_open(&active, &sm8250) == 0);
+    assert(vendor_fps_requests == 1 && active->stride == 512 && active->slice_height == 256);
+    dmd_v4l2_enc_close(active);
+    active = NULL;
+    sm8250.h264_deblock_mode = 1;
+    assert(dmd_v4l2_enc_open(&active, &sm8250) == -1 && errno == ENOTSUP && !active);
+    sm8250_layout = 0;
     advertised_max = 8192;
     /* Generic vendor ranges for an unenumerated codec must be ignored. */
     assert(dmd_v4l2_enc_get_limits(DMD_ENC_VP9_0, &minw, &minh, &maxw, &maxh) == -1);

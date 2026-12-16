@@ -200,7 +200,7 @@ struct dmd_surface {
     unsigned int format; /* VA_RT_FORMAT_* */
     unsigned char *data;
     size_t data_size;
-    /* Read-only, externally owned NV12 input. The import owns duplicated
+    /* Read-only, externally owned video input. The import owns duplicated
      * descriptors/mappings; an in-flight snapshot retains it independently. */
     struct dmd_import *imported;
     /* dumb buffer 后备存储：exportable 非 0 表示 data 是 mmap 出来的可导出
@@ -302,6 +302,13 @@ struct dmd_image {
  *   ffmpeg 传的是已解包的 field_poc[0]（vaapi_h264.c:74），
  *   不是码流里 6 bit 会回绕的 poc_lsb，故可直接比较大小。
  */
+struct dmd_vpp_job {
+    VASurfaceID source;
+    VARectangle region;
+    int bt709;
+    int full_range;
+};
+
 struct dmd_context {
     int in_use;
     VAContextID id;
@@ -309,6 +316,7 @@ struct dmd_context {
     VAProfile profile;
     VAEntrypoint entrypoint;
     struct dmd_encode *encoder;
+    struct dmd_vpp_job vpp;
     struct dmd_video_stats *video_stats;
     int codec; /* DMD_CODEC_* */
     unsigned int picture_width;
@@ -877,9 +885,21 @@ size_t dmd_h264_build_pps_nalu(const VAPictureParameterBufferH264 *pp,
                                unsigned int def_l1_minus1,
                                unsigned char *out, size_t out_cap);
 
-/* External linear NV12 surfaces are encoder inputs. No caller FD is adopted. */
+/* PRIME inputs retain their own FD references. */
+VAStatus dmd_import_map_rgb(const struct dmd_surface *surface,
+                            const unsigned char **pixels, unsigned *pitch,
+                            unsigned *red_index);
+VAStatus dmd_import_unmap_rgb(const struct dmd_surface *surface);
+
+void dmd_surface_begin_write(struct dmd_surface *s);
+void dmd_surface_end_write(struct dmd_surface *s);
+void dmd_init_vpp(VADriverContextP ctx);
+VAStatus dmd_vpp_submit_locked(struct dmd_driver *drv, struct dmd_context *c,
+                               VABufferID *buffers, int num_buffers);
+VAStatus dmd_vpp_end_locked(struct dmd_driver *drv, struct dmd_context *c);
+
 VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
-                                  unsigned height, unsigned memory_type,
+                                  unsigned height, unsigned format, unsigned memory_type,
                                   const void *descriptor);
 void dmd_import_ref(struct dmd_import *imported);
 void dmd_import_unref(struct dmd_import *imported);

@@ -39,7 +39,6 @@
 #include "encode.h"
 #include "hevc_slice.h"
 
-static void dumb_sync_end_write(struct dmd_surface *s);
 static void encode_output_error_locked(struct dmd_driver *drv,
                                        struct dmd_context *c, VAStatus status);
 
@@ -504,7 +503,7 @@ static int surface_alloc_dumb(struct dmd_surface *s, int drm_fd,
      * （可能是上一个进程的残留），而不是我们以为的黑/绿画面。
      * 这里 fd 刚建好，正好补一次 END —— 清零发生在 fd 之前，
      * 拿不到 START/END 的完整包裹，但 clean 语义仍然有效。 */
-    dumb_sync_end_write(s);
+    dmd_surface_end_write(s);
     return 0;
 }
 
@@ -525,7 +524,7 @@ static int surface_alloc_dumb(struct dmd_surface *s, int drm_fd,
  * 比完全不同步（恒绿屏）更难判断。
  *
  * 两个函数分别对应写访问的开始与结束，调用方必须包住整段 memcpy。 */
-static void dumb_sync_begin_write(struct dmd_surface *s)
+void dmd_surface_begin_write(struct dmd_surface *s)
 {
     if (!s || s->dumb_sync_fd < 0)
         return;
@@ -541,7 +540,7 @@ static void dumb_sync_begin_write(struct dmd_surface *s)
     }
 }
 
-static void dumb_sync_end_write(struct dmd_surface *s)
+void dmd_surface_end_write(struct dmd_surface *s)
 {
     if (!s || s->dumb_sync_fd < 0)
         return;
@@ -578,6 +577,7 @@ static VAStatus surface_alloc_locked(struct dmd_surface *s, VASurfaceID id,
     size_t size = (size_t)stride * bh * 3 / 2;
 
     memset(s, 0, sizeof(*s));
+    s->dumb_sync_fd = s->dumb_drm_fd = -1;
 
     /* 优先用可导出的 dumb buffer；不支持就退回普通 heap。 */
     if (surface_alloc_dumb(s, drm_fd, stride, bh, bpp, size) != 0) {
@@ -701,8 +701,10 @@ static VAStatus create_imported_surfaces(VADriverContextP ctx, unsigned format,
     struct dmd_driver *drv = dmd_get_driver(ctx);
     if (!drv || !surfaces || !descriptors || !count || count > DMD_MAX_SURFACE_OBJECTS)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
-    if (format != VA_RT_FORMAT_YUV420)
+    if (format != VA_RT_FORMAT_YUV420 && format != VA_RT_FORMAT_RGB32)
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    if (format == VA_RT_FORMAT_RGB32 && memory_type != VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+        return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
     if (width < DMD_MIN_WIDTH || height < DMD_MIN_HEIGHT ||
         width > DMD_MAX_WIDTH || height > DMD_MAX_HEIGHT || ((width | height) & 1))
         return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
@@ -721,7 +723,7 @@ static VAStatus create_imported_surfaces(VADriverContextP ctx, unsigned format,
         if (!slot) { status = VA_STATUS_ERROR_ALLOCATION_FAILED; break; }
         const void *desc = memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 ?
             (const VADRMPRIMESurfaceDescriptor *)descriptors + made : descriptors;
-        status = dmd_import_surface_init(slot, width, height, memory_type, desc);
+        status = dmd_import_surface_init(slot, width, height, format, memory_type, desc);
         if (status != VA_STATUS_SUCCESS) break;
         slot->in_use = 1;
         slot->id = drv->next_surface_id++;
@@ -744,9 +746,7 @@ VAStatus dmd_CreateSurfaces2(VADriverContextP ctx, unsigned int format,
                              VASurfaceAttrib *attrib_list,
                              unsigned int num_attribs)
 {
-    /* attrib_list 里消费者只可能传 PixelFormat（NV12 或 P010）与
-     * MemoryType（要 VA 内部，我们不支持外部内存导入）。
-     * PixelFormat 是位深的**唯一**可靠来源：v2 的 format 参数很多调用方
+    /* PixelFormat 是内部 YUV surface 位深的唯一可靠来源：v2 的 format 参数很多调用方
      * 仍传 VA_RT_FORMAT_YUV420（Chrome/ffmpeg 实测如此），所以 P010 时
      * 由这里把 format 提升到 YUV420_10，让 surface_alloc_locked 按
      * 2 字节/样本分配。 */
@@ -769,10 +769,14 @@ VAStatus dmd_CreateSurfaces2(VADriverContextP ctx, unsigned int format,
     }
     if (memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME ||
         memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2) {
+        uint32_t fourcc = VA_FOURCC_NV12;
+        if (external && format == VA_RT_FORMAT_RGB32 &&
+            memory_type == VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2)
+            fourcc = ((const VADRMPRIMESurfaceDescriptor *)external)->fourcc;
         for (unsigned i = 0; i < num_attribs; i++)
             if (attrib_list[i].type == VASurfaceAttribPixelFormat &&
                 (attrib_list[i].value.type != VAGenericValueTypeInteger ||
-                 attrib_list[i].value.value.i != VA_FOURCC_NV12))
+                 (uint32_t)attrib_list[i].value.value.i != fourcc))
                 return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
         return create_imported_surfaces(ctx, format, width, height, surfaces,
                                          num_surfaces, memory_type, external);
@@ -1052,8 +1056,9 @@ VAStatus dmd_CreateContext(VADriverContextP ctx, VAConfigID config_id,
         return VA_STATUS_ERROR_INVALID_CONFIG;
     }
     profile = cfg->profile;
+    const int vpp = cfg->entrypoint == VAEntrypointVideoProc;
     codec = dmd_profile_to_codec(profile);
-    if (codec < 0) {
+    if (codec < 0 && !vpp) {
         pthread_mutex_unlock(&drv->lock);
         return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
     }
@@ -1091,6 +1096,11 @@ VAStatus dmd_CreateContext(VADriverContextP ctx, VAConfigID config_id,
     c->picture_height = (unsigned int)picture_height;
     c->flag = flag;
     c->current_target = VA_INVALID_ID;
+    if (vpp) {
+        *context = c->id;
+        pthread_mutex_unlock(&drv->lock);
+        return VA_STATUS_SUCCESS;
+    }
 
     c->video_stats = dmd_video_stats_create(c->id, cfg->entrypoint == VAEntrypointEncSlice,
                                             codec, (int)profile, DMD_VENDOR_STRING);
@@ -1779,6 +1789,20 @@ VAStatus dmd_BeginPicture(VADriverContextP ctx, VAContextID context,
         return VA_STATUS_ERROR_SURFACE_BUSY;
     }
 
+    if (c->entrypoint == VAEntrypointVideoProc) {
+        VAStatus status = VA_STATUS_SUCCESS;
+        if (s->format != VA_RT_FORMAT_YUV420 || s->imported)
+            status = VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+        else if (s->state == DMD_SURFACE_PENDING)
+            status = VA_STATUS_ERROR_SURFACE_BUSY;
+        else {
+            c->current_target = render_target;
+            c->vpp.source = VA_INVALID_ID;
+        }
+        pthread_mutex_unlock(&drv->lock);
+        return status;
+    }
+
     if (c->encoder) {
         if (drv->io_busy[c - drv->contexts]) {
             pthread_mutex_unlock(&drv->lock);
@@ -1892,6 +1916,12 @@ VAStatus dmd_RenderPicture(VADriverContextP ctx, VAContextID context,
     if (c->current_target == VA_INVALID_ID) {
         pthread_mutex_unlock(&drv->lock);
         return VA_STATUS_ERROR_INVALID_CONTEXT; /* 没 BeginPicture */
+    }
+
+    if (c->entrypoint == VAEntrypointVideoProc) {
+        VAStatus status = dmd_vpp_submit_locked(drv, c, buffers, num_buffers);
+        pthread_mutex_unlock(&drv->lock);
+        return status;
     }
 
     if (c->encoder) {
@@ -3255,6 +3285,18 @@ static VAStatus end_picture(VADriverContextP ctx, VAContextID context)
     if (c->current_target == VA_INVALID_ID) {
         pthread_mutex_unlock(&drv->lock);
         return VA_STATUS_ERROR_INVALID_CONTEXT;
+    }
+
+    if (c->entrypoint == VAEntrypointVideoProc) {
+        VAStatus status;
+        if (surface_images_locked(drv, c->current_target, 1)) {
+            c->current_target = VA_INVALID_ID;
+            status = VA_STATUS_ERROR_SURFACE_BUSY;
+        } else {
+            status = dmd_vpp_end_locked(drv, c);
+        }
+        pthread_mutex_unlock(&drv->lock);
+        return status;
     }
 
     if (c->encoder) {
@@ -4850,7 +4892,7 @@ static void store_clipped_locked(struct dmd_surface *s, const struct dmd_frame *
     cols &= ~1u;                     /* 色度 2x2，奇数会拆开 U/V 对 */
     rows &= ~1u;
 
-    dumb_sync_begin_write(s);
+    dmd_surface_begin_write(s);
 
     for (unsigned int r = 0; r < rows; r++)
         memcpy(s->data + (size_t)r * s->stride,
@@ -4874,7 +4916,7 @@ static void store_clipped_locked(struct dmd_surface *s, const struct dmd_frame *
         }
     }
 
-    dumb_sync_end_write(s);
+    dmd_surface_end_write(s);
 }
 
 static void surface_store_frame_data_locked(struct dmd_surface *s,
@@ -4986,14 +5028,14 @@ static void surface_store_frame_data_locked(struct dmd_surface *s,
      * surface_alloc_dumb 用 memset 把缓冲清成了全零，而 NV12 全零转 RGB
      * 恰好是纯绿。CPU 读路径（ffmpeg 的 DeriveImage）走同一份 cache，
      * 不受影响，所以 md5 校验发现不了这个缺陷。 */
-    dumb_sync_begin_write(s);
+    dmd_surface_begin_write(s);
 
     size_t copy = f->size < need ? f->size : need;
     memcpy(s->data, f->data, copy);
     if (copy < need)
         memset(s->data + copy, 0, need - copy);
 
-    dumb_sync_end_write(s);
+    dmd_surface_end_write(s);
 
     surf_dump_store(s, (unsigned)f->unit_seq);
     s->decode_status = VA_STATUS_SUCCESS;

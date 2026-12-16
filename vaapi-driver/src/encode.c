@@ -64,6 +64,7 @@ static int same_config(const struct dmd_enc_config *a,
            a->peak_bitrate == b->peak_bitrate &&
            a->fps_num == b->fps_num && a->fps_den == b->fps_den &&
            a->gop_size == b->gop_size && a->cbr == b->cbr &&
+           a->cqp == b->cqp && a->fixed_qp == b->fixed_qp &&
            a->min_qp == b->min_qp && a->max_qp == b->max_qp &&
            a->h264_deblock_mode == b->h264_deblock_mode &&
            a->h264_deblock_alpha == b->h264_deblock_alpha &&
@@ -102,7 +103,8 @@ struct dmd_encode *dmd_encode_create(VAProfile profile, unsigned width,
     }
     if (!width || !height || width > DMD_MAX_WIDTH || height > DMD_MAX_HEIGHT ||
         (width & 1) || (height & 1) ||
-        (rate_control != VA_RC_CBR && rate_control != VA_RC_VBR)) {
+        (rate_control != VA_RC_CBR && rate_control != VA_RC_VBR &&
+         (rate_control != VA_RC_CQP || backend_profile > DMD_ENC_H264_HIGH))) {
         errno = EINVAL;
         return NULL;
     }
@@ -118,6 +120,7 @@ struct dmd_encode *dmd_encode_create(VAProfile profile, unsigned width,
     e->config.fps_num = 30;
     e->config.fps_den = 1;
     e->config.cbr = rate_control == VA_RC_CBR;
+    e->config.cqp = rate_control == VA_RC_CQP;
     e->source = e->reconstructed = e->last_reconstructed = VA_INVALID_ID;
     e->coded = VA_INVALID_ID;
     return e;
@@ -380,7 +383,7 @@ static VAStatus render_slice(struct dmd_encode *e, const void *data, unsigned si
         if (p.slice_type > 9 || (type != 0 && type != 2) ||
             p.macroblock_address ||
             p.num_macroblocks != ((e->config.width + 15) / 16) * ((e->config.height + 15) / 16) ||
-            p.macroblock_info != VA_INVALID_ID || p.slice_qp_delta ||
+            p.macroblock_info != VA_INVALID_ID || (p.slice_qp_delta && !e->config.cqp) ||
             p.num_ref_idx_l0_active_minus1 || p.num_ref_idx_l1_active_minus1 ||
             p.luma_weight_l0_flag || p.chroma_weight_l0_flag ||
             p.luma_weight_l1_flag || p.chroma_weight_l1_flag)
@@ -627,9 +630,17 @@ VAStatus dmd_encode_end(struct dmd_encode *e, const struct dmd_surface *source,
     size_t need = plane_size + plane_size / 2;
     if (need > source->data_size)
         return VA_STATUS_ERROR_INVALID_SURFACE;
-    if (!e->config.bitrate || e->config.bitrate > INT_MAX)
+    if ((!e->config.cqp && !e->config.bitrate) || e->config.bitrate > INT_MAX)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
     if (is_h264(e)) {
+        if (e->config.cqp) {
+            const int qp = e->picture.h264.pic_init_qp + e->slice.h264.slice_qp_delta;
+            if (qp < 0 || qp > 51)
+                return VA_STATUS_ERROR_INVALID_PARAMETER;
+            /* Downstream msm can report new QP controls after STREAMON
+             * while its bitstream continues to use the initial QP. */
+            e->config.fixed_qp = (unsigned)qp;
+        }
         unsigned type = e->slice.h264.slice_type % 5;
         if (type == 2) e->keyframe = 1;
         else if (e->keyframe) return VA_STATUS_ERROR_INVALID_PARAMETER;

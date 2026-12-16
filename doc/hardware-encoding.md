@@ -23,7 +23,7 @@ FFmpeg / VA-API 应用
 
 后端支持普通 MMAP、现代 msm 的 DMABUF，以及旧 msm 的 USERPTR
 `plane.reserved[0]` fd 约定。新旧 msm 内核的适配代码都经过模拟测试，
-本轮真机验证仅覆盖下表中的 SM8750P。
+真机验证覆盖 SM8750P 和使用厂商 4.19 内核的 SM8250。
 
 ## 声明能力与实际范围
 
@@ -33,14 +33,16 @@ FFmpeg / VA-API 应用
 | HEVC | Main |
 | VP9 | Profile 0；仅在设备枚举该编码器时声明 |
 | 输入 | progressive 8bit NV12；宽高为偶数；不含编码器内缩放 |
-| 码率控制 | CBR / VBR；VBR 区分平均目标与峰值建议 |
+| 码率控制 | CBR / VBR；VBR 区分平均目标与峰值建议。H.264 另可按设备能力声明 CQP |
 | 帧结构 | I/P、单前向参考、单 slice；不支持 B 帧或长期参考 |
 | 参数 | 分数帧率、GOP、强制关键帧、profile/level |
-| 不支持 | 10bit/HDR、AV1 编码、CQP/ICQ、ROI、自定义量化矩阵、packed headers |
+| 不支持 | 10bit/HDR、AV1 编码、ICQ、ROI、自定义量化矩阵、packed headers |
 
 `VAEntrypointEncSlice` 依据所选节点的 `ENUM_FMT` 与 profile 控件实际探测。
 分辨率查询与打开会话还会检查设备的 `ENUM_FRAMESIZES`，并核对协商结果，
 不会把驱动静默改成其他编码格式或尺寸当作成功。
+当 SM8250 厂商内核返回全零的分辨率范围时，以 `S_FMT` 校验请求尺寸。
+该内核通过私有 V4L2 控件设置帧率，并在像素格式中报告 NV12 的实际对齐高度。
 profile 可枚举不代表所有分辨率、码率模式、level 或固件组合均已出流验证。
 
 硬件负责生成 SPS/PPS/VPS 和具体编码工具；应用的初始 QP、HRD/VBV、
@@ -108,6 +110,24 @@ VA surface 池尺寸可能是 1920×1088，而视频可见尺寸为 1920×1080�
 明确下载/上传后已验证输出为 1080 行。不要仅以转码退出码为 0 判断尺寸正确。
 非零左/上 crop 的编码输入暂不支持，需应用先整理为从原点开始的 NV12 图像。
 
+### KRDP 的 RGB 桌面捕获
+
+KRDP 通过 PipeWire 接收 RGB DMA-BUF。KPipeWire 使用
+`hwmap=mode=direct:derive_device=vaapi,scale_vaapi=format=nv12:mode=fast`
+将画面交给 H.264 编码器。驱动通过 `VAProfileNone / VAEntrypointVideoProc`
+接受线性 PRIME_2 的 BGRA、BGRX、RGBA 和 RGBX 输入，在 CPU 上转换成 NV12，
+再由 V4L2 视频硬件编码。VPP 支持裁剪和最近邻缩放，输出限于单个 NV12
+surface，输入限于单个线性 RGB 对象。
+
+设备能关闭帧级码率控制并读回 I/P QP 控件时，驱动才为 H.264 声明 CQP。
+I/P 帧在同一编码会话使用同一个 QP。SM8250 上运行中写入新 QP 可以成功
+回读，但真实码流仍使用初始值，驱动据此拒绝会话中途变更 QP 的请求。
+
+试用时可通过 `LIBVA_DRIVERS_PATH` 让 KRDP 加载构建目录里的驱动，
+并用 `KPIPEWIRE_FORCE_ENCODER=h264_vaapi` 要求 KPipeWire 使用硬件编码。
+SM8250 上已通过独立的 Freedreno/KWin 会话验证，FreeRDP 收到 1024×768
+及 1920×1080 画面，驱动日志确认使用 `h264_vaapi` 与 CQP。
+
 ## 自动测试与真机探针
 
 `make tests` 包含既有 AV1 单测，以及新增的三组编码测试：
@@ -117,6 +137,7 @@ VA surface 池尺寸可能是 1920×1088，而视频可见尺寸为 1920×1080�
   溢出、设备错误、尺寸范围与 fd/mapping 清理。
 - 完整 VA vtable：PutImage、编码 buffer、MapBuffer/SyncBuffer、失败状态、
   并发销毁源 surface/coded buffer，以及独立 context 不被硬件等待堵住。
+  同时覆盖线性 RGB 导入、裁剪、BT.709 转换与 CQP 编码交接。
 
 真机探针直接调用本驱动的 VA vtable，不依赖 libva 的显示初始化：
 
@@ -153,6 +174,22 @@ H.264 硬解→显式像素传递→HEVC 硬编亦输出 1920×1080、60/60 帧�
 **未在真机验证出流**。设备报告范围为 128×128～8192×8192，驱动另受现有
 VA surface 上限 8192×4320 约束。Chrome 验证见下节；本轮没有进行 4K、
 长时间编码、OBS 或旧内核真机测试，不将这些结果扩展到其他设备。
+
+### SM8250 实测（2026-12-11）
+
+DroidSpaces Debian 13 arm64 容器，厂商内核 `4.19.325`，FFmpeg 7.1，
+libva 2.22。以下 MP4 均编码并独立软件解码 60 帧，可见尺寸与输入一致。
+
+| VA-API 编码 | 分辨率 | 帧率 | 码率控制 |
+|---|---|---|---|
+| H.264 Constrained Baseline | 320×240 | 30 | CBR |
+| H.264 Main | 638×358 | 30000/1001 | VBR |
+| H.264 High | 1920×1080 | 30 | CBR |
+| HEVC Main | 638×358 | 30000/1001 | VBR |
+| HEVC Main | 1920×1080 | 30 | CBR |
+
+638×358 测试图案的平均 PSNR 分别为 H.264 40.18 dB、HEVC 40.33 dB。
+同一条 H.264 码流用修复前后的驱动硬解，60 帧 NV12 的 `framemd5` 完全一致。
 
 ## tmp 容器安装复测（2026-11-14）
 

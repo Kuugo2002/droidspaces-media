@@ -37,6 +37,16 @@ static int encode_profile_supported(VADriverContextP ctx, VAProfile profile)
     return drv && p >= 0 && (drv->encode_caps & DMD_ENC_CAP(p));
 }
 
+static unsigned encode_rate_controls(VADriverContextP ctx, VAProfile profile)
+{
+    struct dmd_driver *drv = dmd_get_driver(ctx);
+    const int p = encode_profile_index(profile);
+    unsigned rc = VA_RC_CBR | VA_RC_VBR;
+    if (drv && p >= 0 && (drv->encode_caps & DMD_ENC_CQP_CAP(p)))
+        rc |= VA_RC_CQP;
+    return rc;
+}
+
 static void encode_dimensions(VAProfile profile, unsigned *min_w, unsigned *min_h,
                                unsigned *max_w, unsigned *max_h)
 {
@@ -277,6 +287,7 @@ VAStatus dmd_QueryConfigProfiles(VADriverContextP ctx, VAProfile *profile_list,
             continue;
         profile_list[n++] = p;
     }
+    profile_list[n++] = VAProfileNone;
     *num_profiles = n;
     return VA_STATUS_SUCCESS;
 }
@@ -287,6 +298,12 @@ VAStatus dmd_QueryConfigEntrypoints(VADriverContextP ctx, VAProfile profile,
 {
     if (!ctx || !entrypoint_list || !num_entrypoints)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
+
+    if (profile == VAProfileNone) {
+        entrypoint_list[0] = VAEntrypointVideoProc;
+        *num_entrypoints = 1;
+        return VA_STATUS_SUCCESS;
+    }
 
     int decode = dmd_profile_supported(profile);
     int encode = encode_profile_supported(ctx, profile);
@@ -319,6 +336,22 @@ static uint32_t rt_formats_for_profile(VAProfile profile)
     return VA_RT_FORMAT_YUV420;
 }
 
+static VAStatus validate_entrypoint(VADriverContextP ctx, VAProfile profile,
+                                    VAEntrypoint entrypoint)
+{
+    if (profile == VAProfileNone)
+        return entrypoint == VAEntrypointVideoProc ? VA_STATUS_SUCCESS :
+               VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+    const int decode = dmd_profile_supported(profile);
+    const int encode = encode_profile_supported(ctx, profile);
+    if (!decode && !encode)
+        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    if ((entrypoint == VAEntrypointEncSlice && encode) ||
+        (entrypoint == VAEntrypointVLD && decode))
+        return VA_STATUS_SUCCESS;
+    return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
+}
+
 VAStatus dmd_GetConfigAttributes(VADriverContextP ctx, VAProfile profile,
                                  VAEntrypoint entrypoint,
                                  VAConfigAttrib *attrib_list, int num_attribs)
@@ -328,12 +361,10 @@ VAStatus dmd_GetConfigAttributes(VADriverContextP ctx, VAProfile profile,
     if (num_attribs < 0)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
 
-    if (!dmd_profile_supported(profile) && !encode_profile_supported(ctx, profile))
-        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    VAStatus status = validate_entrypoint(ctx, profile, entrypoint);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
     const int encoding = entrypoint == VAEntrypointEncSlice;
-    if ((encoding && !encode_profile_supported(ctx, profile)) ||
-        (!encoding && (entrypoint != VAEntrypointVLD || !dmd_profile_supported(profile))))
-        return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
     unsigned min_w, min_h, max_w = DMD_MAX_WIDTH, max_h = DMD_MAX_HEIGHT;
     if (encoding)
@@ -345,7 +376,7 @@ VAStatus dmd_GetConfigAttributes(VADriverContextP ctx, VAProfile profile,
         if (encoding) {
             switch (attrib_list[i].type) {
             case VAConfigAttribRTFormat: attrib_list[i].value = VA_RT_FORMAT_YUV420; break;
-            case VAConfigAttribRateControl: attrib_list[i].value = VA_RC_CBR | VA_RC_VBR; break;
+            case VAConfigAttribRateControl: attrib_list[i].value = encode_rate_controls(ctx, profile); break;
             case VAConfigAttribEncMaxRefFrames: attrib_list[i].value = 1; break;
             case VAConfigAttribEncMaxSlices: attrib_list[i].value = 1; break;
             case VAConfigAttribEncPackedHeaders:
@@ -371,7 +402,8 @@ VAStatus dmd_GetConfigAttributes(VADriverContextP ctx, VAProfile profile,
             break;
         case VAConfigAttribDecSliceMode:
             /* daemon 接收的是完整 Annex B 数据单元，对应 normal slice 模式。 */
-            attrib_list[i].value = VA_DEC_SLICE_MODE_NORMAL;
+            attrib_list[i].value = profile == VAProfileNone ? VA_ATTRIB_NOT_SUPPORTED :
+                                   VA_DEC_SLICE_MODE_NORMAL;
             break;
         default:
             attrib_list[i].value = VA_ATTRIB_NOT_SUPPORTED;
@@ -395,12 +427,10 @@ VAStatus dmd_CreateConfig(VADriverContextP ctx, VAProfile profile,
     if (num_attribs > DMD_MAX_CONFIG_ATTRIBUTES)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
 
-    if (!dmd_profile_supported(profile) && !encode_profile_supported(ctx, profile))
-        return VA_STATUS_ERROR_UNSUPPORTED_PROFILE;
+    VAStatus status = validate_entrypoint(ctx, profile, entrypoint);
+    if (status != VA_STATUS_SUCCESS)
+        return status;
     const int encoding = entrypoint == VAEntrypointEncSlice;
-    if ((encoding && !encode_profile_supported(ctx, profile)) ||
-        (!encoding && (entrypoint != VAEntrypointVLD || !dmd_profile_supported(profile))))
-        return VA_STATUS_ERROR_UNSUPPORTED_ENTRYPOINT;
 
     if (encoding) {
         for (int i = 0; i < num_attribs; i++) {
@@ -411,7 +441,8 @@ VAStatus dmd_CreateConfig(VADriverContextP ctx, VAProfile profile,
                     return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
                 break;
             case VAConfigAttribRateControl:
-                if (value != VA_RC_CBR && value != VA_RC_VBR)
+                if (value != VA_RC_CBR && value != VA_RC_VBR &&
+                    (value != VA_RC_CQP || !(encode_rate_controls(ctx, profile) & VA_RC_CQP)))
                     return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
                 break;
             case VAConfigAttribEncMaxRefFrames:
@@ -431,6 +462,15 @@ VAStatus dmd_CreateConfig(VADriverContextP ctx, VAProfile profile,
         }
     }
 
+    if (profile == VAProfileNone) {
+        for (int i = 0; i < num_attribs; i++) {
+            if (attrib_list[i].type != VAConfigAttribRTFormat)
+                return VA_STATUS_ERROR_ATTR_NOT_SUPPORTED;
+            if (attrib_list[i].value != VA_RT_FORMAT_YUV420)
+                return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+        }
+    }
+
     if (!encoding && profile == VAProfileHEVCMain10) {
         for (int i = 0; i < num_attribs; i++)
             if (attrib_list[i].type == VAConfigAttribRTFormat &&
@@ -439,7 +479,7 @@ VAStatus dmd_CreateConfig(VADriverContextP ctx, VAProfile profile,
                 return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     }
 
-    VAStatus status = VA_STATUS_ERROR_ALLOCATION_FAILED;
+    status = VA_STATUS_ERROR_ALLOCATION_FAILED;
 
     pthread_mutex_lock(&drv->lock);
     for (int i = 0; i < DMD_MAX_CONFIGS; i++) {

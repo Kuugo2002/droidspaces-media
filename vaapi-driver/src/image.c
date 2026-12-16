@@ -51,6 +51,7 @@ static int surface_image_busy_locked(struct dmd_driver *drv, VASurfaceID surface
 struct dmd_import {
     atomic_uint refs;
     unsigned count, width, height;
+    uint32_t fourcc;
     struct { int fd; unsigned char *map; size_t size; } objects[4];
     struct { unsigned object, offset, pitch; } planes[2];
 };
@@ -97,8 +98,19 @@ static VAStatus import_validate_size(int fd, unsigned declared_size)
         VA_STATUS_SUCCESS : VA_STATUS_ERROR_INVALID_PARAMETER;
 }
 
+static uint32_t rgb_drm_format(uint32_t fourcc)
+{
+    switch (fourcc) {
+    case VA_FOURCC_BGRA: return DRM_FORMAT_ARGB8888;
+    case VA_FOURCC_BGRX: return DRM_FORMAT_XRGB8888;
+    case VA_FOURCC_RGBA: return DRM_FORMAT_ABGR8888;
+    case VA_FOURCC_RGBX: return DRM_FORMAT_XBGR8888;
+    default: return 0;
+    }
+}
+
 VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
-                                  unsigned height, unsigned memory_type,
+                                  unsigned height, unsigned format, unsigned memory_type,
                                   const void *descriptor)
 {
     if (!surface || !descriptor || !width || !height ||
@@ -133,7 +145,9 @@ VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
     } else {
         return VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE;
     }
-    if (desc.fourcc != VA_FOURCC_NV12)
+    const uint32_t rgb_drm = rgb_drm_format(desc.fourcc);
+    if ((format == VA_RT_FORMAT_RGB32 && !rgb_drm) ||
+        (format == VA_RT_FORMAT_YUV420 && desc.fourcc != VA_FOURCC_NV12))
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     if (desc.width != width || desc.height != height ||
         desc.num_objects < 1 || desc.num_objects > 4)
@@ -144,16 +158,22 @@ VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
     input->count = desc.num_objects;
     input->width = width;
     input->height = height;
+    input->fourcc = desc.fourcc;
     for (unsigned i = 0; i < input->count; i++) input->objects[i].fd = -1;
     VAStatus status = VA_STATUS_ERROR_INVALID_PARAMETER;
-    if (desc.num_layers == 1 && desc.layers[0].drm_format == DRM_FORMAT_NV12 &&
+    if (rgb_drm && desc.num_layers == 1 && desc.layers[0].drm_format == rgb_drm &&
+        desc.layers[0].num_planes == 1 && desc.num_objects == 1) {
+        input->planes[0].object = desc.layers[0].object_index[0];
+        input->planes[0].offset = desc.layers[0].offset[0];
+        input->planes[0].pitch = desc.layers[0].pitch[0];
+    } else if (!rgb_drm && desc.num_layers == 1 && desc.layers[0].drm_format == DRM_FORMAT_NV12 &&
         desc.layers[0].num_planes == 2) {
         for (unsigned p = 0; p < 2; p++) {
             input->planes[p].object = desc.layers[0].object_index[p];
             input->planes[p].offset = desc.layers[0].offset[p];
             input->planes[p].pitch = desc.layers[0].pitch[p];
         }
-    } else if (desc.num_layers == 2 && desc.layers[0].num_planes == 1 &&
+    } else if (!rgb_drm && desc.num_layers == 2 && desc.layers[0].num_planes == 1 &&
                desc.layers[1].num_planes == 1 &&
                desc.layers[0].drm_format == DRM_FORMAT_R8 &&
                desc.layers[1].drm_format == DRM_FORMAT_GR88) {
@@ -167,17 +187,20 @@ VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
         goto fail;
     }
     uint64_t ends[2];
-    for (unsigned p = 0; p < 2; p++) {
+    const unsigned num_planes = rgb_drm ? 1 : 2;
+    const unsigned row_bytes = width * (rgb_drm ? 4 : 1);
+    const unsigned alignment = rgb_drm ? 3 : 1;
+    for (unsigned p = 0; p < num_planes; p++) {
         unsigned object = input->planes[p].object;
         unsigned rows = p ? height / 2 : height;
-        if (object >= input->count || input->planes[p].pitch < width ||
-            (input->planes[p].pitch | input->planes[p].offset) & 1)
+        if (object >= input->count || input->planes[p].pitch < row_bytes ||
+            ((input->planes[p].pitch | input->planes[p].offset) & alignment))
             goto fail;
         ends[p] = (uint64_t)input->planes[p].offset +
-                  (uint64_t)(rows - 1) * input->planes[p].pitch + width;
+                  (uint64_t)(rows - 1) * input->planes[p].pitch + row_bytes;
         if (ends[p] > desc.objects[object].size) goto fail;
     }
-    if (input->planes[0].object == input->planes[1].object &&
+    if (num_planes == 2 && input->planes[0].object == input->planes[1].object &&
         input->planes[0].offset < ends[1] && input->planes[1].offset < ends[0])
         goto fail;
     uint64_t total = 0;
@@ -187,7 +210,8 @@ VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
             goto fail;
         }
         total += desc.objects[i].size;
-        if (desc.objects[i].fd < 0 || !desc.objects[i].size || total > DMD_MAX_FRAME_BYTES)
+        const uint64_t limit = rgb_drm ? 3ull * DMD_MAX_FRAME_BYTES : DMD_MAX_FRAME_BYTES;
+        if (desc.objects[i].fd < 0 || !desc.objects[i].size || total > limit)
             goto fail;
         input->objects[i].size = desc.objects[i].size;
         input->objects[i].fd = fcntl(desc.objects[i].fd, F_DUPFD_CLOEXEC, 3);
@@ -209,18 +233,22 @@ VAStatus dmd_import_surface_init(struct dmd_surface *surface, unsigned width,
         }
         input->objects[i].map = map;
     }
-    const unsigned stride = dmd_align_up(width, DMD_WIDTH_ALIGN);
-    const unsigned slice = dmd_align_up(height, DMD_HEIGHT_ALIGN);
-    const size_t size = (size_t)stride * slice * 3 / 2;
-    unsigned char *data = calloc(1, size);
-    if (!data) { status = VA_STATUS_ERROR_ALLOCATION_FAILED; goto fail; }
-    memset(data + (size_t)stride * slice, 128, (size_t)stride * slice / 2);
+    const unsigned stride = rgb_drm ? input->planes[0].pitch :
+                                      dmd_align_up(width, DMD_WIDTH_ALIGN);
+    const unsigned slice = rgb_drm ? height : dmd_align_up(height, DMD_HEIGHT_ALIGN);
+    const size_t size = rgb_drm ? 0 : (size_t)stride * slice * 3 / 2;
+    unsigned char *data = NULL;
+    if (!rgb_drm) {
+        data = calloc(1, size);
+        if (!data) { status = VA_STATUS_ERROR_ALLOCATION_FAILED; goto fail; }
+        memset(data + (size_t)stride * slice, 128, (size_t)stride * slice / 2);
+    }
     memset(surface, 0, sizeof(*surface));
     surface->width = surface->visible_width = width;
     surface->height = surface->visible_height = height;
     surface->buf_width = surface->stride = stride;
     surface->buf_height = surface->slice_height = slice;
-    surface->format = VA_RT_FORMAT_YUV420;
+    surface->format = format;
     surface->data = data;
     surface->data_size = size;
     surface->imported = input;
@@ -234,13 +262,38 @@ fail:
     return status;
 }
 
+VAStatus dmd_import_map_rgb(const struct dmd_surface *surface,
+                            const unsigned char **pixels, unsigned *pitch,
+                            unsigned *red_index)
+{
+    const struct dmd_import *input = surface->imported;
+    if (!input || surface->format != VA_RT_FORMAT_RGB32)
+        return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
+    const unsigned object = input->planes[0].object;
+    struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ };
+    if (ioctl(input->objects[object].fd, DMA_BUF_IOCTL_SYNC, &sync) != 0)
+        return VA_STATUS_ERROR_OPERATION_FAILED;
+    *pixels = input->objects[object].map + input->planes[0].offset;
+    *pitch = input->planes[0].pitch;
+    *red_index = input->fourcc == VA_FOURCC_BGRA || input->fourcc == VA_FOURCC_BGRX ? 2 : 0;
+    return VA_STATUS_SUCCESS;
+}
+
+VAStatus dmd_import_unmap_rgb(const struct dmd_surface *surface)
+{
+    const struct dmd_import *input = surface->imported;
+    struct dma_buf_sync sync = { .flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ };
+    return ioctl(input->objects[input->planes[0].object].fd, DMA_BUF_IOCTL_SYNC, &sync) == 0
+        ? VA_STATUS_SUCCESS : VA_STATUS_ERROR_OPERATION_FAILED;
+}
+
 /* Caller retains imported storage across this potentially blocking CPU access.
  * Import FD lifetime and the application FD lifetime are independent. */
 VAStatus dmd_import_copy(const struct dmd_surface *surface, unsigned char *data,
                           size_t capacity)
 {
     struct dmd_import *input = surface->imported;
-    if (!input || !data || capacity < surface->data_size)
+    if (!input || !data || surface->format != VA_RT_FORMAT_YUV420 || capacity < surface->data_size)
         return VA_STATUS_ERROR_INVALID_PARAMETER;
     unsigned started = 0;
     VAStatus status = VA_STATUS_SUCCESS;
@@ -506,8 +559,8 @@ VAStatus dmd_CreateImage(VADriverContextP ctx, VAImageFormat *format, int width,
         return VA_STATUS_ERROR_INVALID_PARAMETER;
     if (width > DMD_MAX_WIDTH || height > DMD_MAX_HEIGHT)
         return VA_STATUS_ERROR_RESOLUTION_NOT_SUPPORTED;
-    /* NV12(8bit) 与 P010(10bit) 两种线性半平面。其余格式要在驱动里做
-     * 色彩/位深转换，那属于 VPP，本驱动不声明。 */
+    /* VAImage only exposes linear NV12/P010. RGB input belongs to the
+     * separate PRIME_2 video-processing path. */
     if (format->fourcc != VA_FOURCC_NV12 && format->fourcc != VA_FOURCC_P010)
         return VA_STATUS_ERROR_UNSUPPORTED_RT_FORMAT;
     const int ten_bit = format->fourcc == VA_FOURCC_P010;

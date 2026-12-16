@@ -25,6 +25,7 @@
 
 #include "driver.h"
 
+#include <va/va_backend_vpp.h>
 #include <va/va_enc_h264.h>
 #include <va/va_enc_hevc.h>
 #include <va/va_enc_vp9.h>
@@ -46,6 +47,7 @@ extern VAStatus __vaDriverInit_1_0(VADriverContextP ctx);
 struct fixture {
     struct VADriverContext va;
     struct VADriverVTable vt;
+    struct VADriverVTableVPP vpp;
     VAConfigID config;
     VAContextID context;
     VASurfaceID surface;
@@ -274,6 +276,7 @@ static void init_driver(struct fixture *f)
 {
     memset(f, 0, sizeof(*f));
     f->va.vtable = &f->vt;
+    f->va.vtable_vpp = &f->vpp;
     f->config = f->context = f->surface = VA_INVALID_ID;
     OK(__vaDriverInit_1_0(&f->va));
     CHECK(f->va.pDriverData != NULL);
@@ -1995,6 +1998,100 @@ static void test_hevc_main10_depth_is_fixed(void)
 }
 #endif
 
+static void test_rgb_video_proc_to_encoder(void)
+{
+    struct fixture f;
+    fake_caps |= DMD_ENC_CQP_CAP(DMD_ENC_H264_BASELINE);
+    init_driver(&f);
+    fake_caps &= ~DMD_ENC_CQP_CAP(DMD_ENC_H264_BASELINE);
+    create_encode(&f, VAProfileH264ConstrainedBaseline, 128, 96, VA_RC_CQP);
+
+    VAConfigID vpp_config;
+    VAContextID vpp_context;
+    OK(f.vt.vaCreateConfig(&f.va, VAProfileNone, VAEntrypointVideoProc,
+                           NULL, 0, &vpp_config));
+    OK(f.vt.vaCreateContext(&f.va, vpp_config, 128, 96, VA_PROGRESSIVE,
+                            &f.surface, 1, &vpp_context));
+    VAProcPipelineCaps caps;
+    OK(f.vpp.vaQueryVideoProcPipelineCaps(&f.va, vpp_context, NULL, 0, &caps));
+    CHECK(caps.num_output_pixel_formats == 1 && caps.output_pixel_format[0] == VA_FOURCC_NV12);
+
+    enum { src_width = 132, src_height = 100, pitch = 544, offset = 64 };
+    int fd = memfd_create("dmd-vpp-test", MFD_CLOEXEC);
+    CHECK(fd >= 0 && ftruncate(fd, offset + pitch * src_height) == 0);
+    uint8_t row[pitch];
+    memset(row, 0xa5, sizeof(row));
+    for (unsigned x = 0; x < src_width; x++) {
+        row[4 * x] = x < src_width / 2 ? 0 : 255;
+        row[4 * x + 1] = 0;
+        row[4 * x + 2] = x < src_width / 2 ? 255 : 0;
+    }
+    for (unsigned y = 0; y < src_height; y++)
+        CHECK(pwrite(fd, row, sizeof(row), offset + y * pitch) == sizeof(row));
+    VADRMPRIMESurfaceDescriptor prime = {
+        .fourcc = VA_FOURCC_BGRX, .width = src_width, .height = src_height,
+        .num_objects = 1, .num_layers = 1,
+        .objects = {{ .fd = fd, .size = offset + pitch * src_height,
+                      .drm_format_modifier = DRM_FORMAT_MOD_LINEAR }},
+        .layers = {{ .drm_format = DRM_FORMAT_XRGB8888, .num_planes = 1,
+                     .offset = { offset }, .pitch = { pitch } }},
+    };
+    VASurfaceAttrib attrs[] = {
+        { .type = VASurfaceAttribMemoryType,
+          .value = { .type = VAGenericValueTypeInteger,
+                     .value.i = VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2 } },
+        { .type = VASurfaceAttribExternalBufferDescriptor,
+          .value = { .type = VAGenericValueTypePointer, .value.p = &prime } },
+    };
+    VASurfaceID rgb;
+    prime.objects[0].drm_format_modifier = DRM_FORMAT_MOD_INVALID;
+    CHECK(f.vt.vaCreateSurfaces2(&f.va, VA_RT_FORMAT_RGB32, src_width, src_height,
+                                 &rgb, 1, attrs, 2) == VA_STATUS_ERROR_UNSUPPORTED_MEMORY_TYPE);
+    prime.objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+    OK(f.vt.vaCreateSurfaces2(&f.va, VA_RT_FORMAT_RGB32, src_width, src_height,
+                              &rgb, 1, attrs, 2));
+    CHECK(close(fd) == 0);
+
+    VARectangle crop = { 2, 2, 128, 96 };
+    VAProcPipelineParameterBuffer pp = {
+        .surface = rgb,
+        .surface_region = &crop,
+        .output_color_standard = VAProcColorStandardBT709,
+        .filter_flags = VA_FILTER_SCALING_FAST,
+    };
+    VABufferID pipeline;
+    OK(f.vt.vaCreateBuffer(&f.va, vpp_context, VAProcPipelineParameterBufferType,
+                           sizeof(pp), 1, &pp, &pipeline));
+    OK(f.vt.vaBeginPicture(&f.va, vpp_context, f.surface));
+    OK(f.vt.vaRenderPicture(&f.va, vpp_context, &pipeline, 1));
+    OK(f.vt.vaDestroyBuffer(&f.va, pipeline));
+    crop.x = -1; /* RenderPicture must have copied the rectangle. */
+    const unsigned start = fake_sync_starts, end = fake_sync_ends;
+    fake_sync_mode = 1;
+    OK(f.vt.vaEndPicture(&f.va, vpp_context));
+    fake_sync_mode = 0;
+    CHECK(fake_sync_starts == start + 1 && fake_sync_ends == end + 1);
+
+    VABufferID coded = make_buffer(&f, VAEncCodedBufferType, 4096, NULL);
+    OK(f.vt.vaBeginPicture(&f.va, f.context, f.surface));
+    render_h264(&f, coded, 1, 0, 0);
+    OK(f.vt.vaEndPicture(&f.va, f.context));
+    check_packet(&f, coded, VAProfileH264ConstrainedBaseline);
+    CHECK(fake_config.cqp && fake_config.fixed_qp == 26);
+    CHECK(fake_pixels[0] == 63 && fake_pixels[63] == 63 && fake_pixels[64] == 32);
+    const size_t uv = (size_t)fake_stride * fake_slice_height;
+    CHECK(fake_pixels[uv] == 102 && fake_pixels[uv + 1] == 240);
+    CHECK(fake_pixels[uv + 64] == 240 && fake_pixels[uv + 65] == 118);
+    OK(f.vt.vaDestroyBuffer(&f.va, coded));
+    OK(f.vt.vaDestroySurfaces(&f.va, &rgb, 1));
+    OK(f.vt.vaDestroyContext(&f.va, vpp_context));
+    OK(f.vt.vaDestroyConfig(&f.va, vpp_config));
+    OK(f.vt.vaDestroyContext(&f.va, f.context));
+    OK(f.vt.vaDestroySurfaces(&f.va, &f.surface, 1));
+    OK(f.vt.vaDestroyConfig(&f.va, f.config));
+    finish_driver(&f);
+}
+
 int main(void)
 {
     CHECK(unsetenv("DMD_VIDEO_STATS") == 0);
@@ -2007,6 +2104,7 @@ int main(void)
     test_concurrent_destruction();
     test_surface_pool_capacity();
     test_prime_import();
+    test_rgb_video_proc_to_encoder();
     test_prime_import_rejects();
     test_prime_size_discovery();
     test_concurrent_import_destruction();

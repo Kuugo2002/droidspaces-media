@@ -253,6 +253,7 @@ static VAStatus dmd_driver_init(VADriverContextP ctx)
     ctx->str_vendor = DMD_VENDOR_STRING;
 
     dmd_init_vtable(ctx->vtable);
+    dmd_init_vpp(ctx);
 
     /* display_type 在 VADriverContext 里是 unsigned long，用 %lx。 */
     dmd_log("init: display_type=0x%lx drm_fd=%d va=%d.%d vendor=%s\n",
